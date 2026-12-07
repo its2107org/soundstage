@@ -1,6 +1,6 @@
 # Soundstage
 
-Ian's iPhone app for his Klipsch Cinema 1200 soundbar (with its wireless subwoofer and surrounds). It talks to the soundbar directly over the home Wi-Fi: no Klipsch account, no internet.
+The owner's iPhone app for his Klipsch Cinema 1200 soundbar (with its wireless subwoofer and surrounds). It talks to the soundbar directly over the home Wi-Fi: no Klipsch account, no internet.
 
 - **Main screen:** power, volume (with mute), presets, sound mode (Movie, Music, Game, Standard, Direct, Party), input, night mode, dialogue boost, a three-band equaliser with quick picks, and separate levels for the subwoofer and each surround speaker.
 - **Presets:** save the current sound (mode, equaliser, night/dialogue, speaker levels and optionally volume) and bring it back with one tap.
@@ -20,4 +20,4 @@ Ian's iPhone app for his Klipsch Cinema 1200 soundbar (with its wireless subwoof
 
 1. **Set up with Apple**: `check` the secrets, create the `identifiers`, then `certificates`, then `testers`.
 2. **Check build and screenshots**: runs on every push; builds for the simulator, runs an end-to-end check against a pretend Cinema 1200 (`scripts/fake_soundbar.py`) and saves screenshots to the `screenshots` branch.
-3. **Build Soundstage**: builds and uploads to TestFlight. Runs on every push to `main`, monthly (so it never expires) and on demand. Uses the same Apple secrets and `Match-Secrets` certificate store as Ian's other apps.
+3. **Build Soundstage**: builds and uploads to TestFlight. Runs on every push to `main`, monthly (so it never expires) and on demand. Uses the same Apple secrets and `Match-Secrets` certificate store as the owner's other apps.
