@@ -6,11 +6,13 @@ import WidgetKit
 enum SoundbarControl {
     enum ControlError: Error, LocalizedError {
         case noSoundbar
+        case notOnWiFi
         case unreachable
 
         var errorDescription: String? {
             switch self {
             case .noSoundbar: "Open Soundstage once to find your soundbar."
+            case .notOnWiFi: "Connect to your home Wi-Fi to control the soundbar."
             case .unreachable: "Couldn't reach the soundbar. Check it's plugged in and on the same Wi-Fi."
             }
         }
@@ -21,10 +23,18 @@ enum SoundbarControl {
         return SoundbarLink(host: soundbar.host)
     }
 
+    private static func requireLink() async throws -> SoundbarLink {
+        let link = try currentLink()
+        if !SoundbarLink.offline && !link.isLoopback {
+            guard await NetworkMonitor.shared.checkWiFi() else { throw ControlError.notOnWiFi }
+        }
+        return link
+    }
+
     /// Reads the soundbar and remembers what it said.
     @discardableResult
     static func refresh() async throws -> SoundbarState {
-        let link = try currentLink()
+        let link = try await requireLink()
         let previous = Store.load().state
         guard let state = try? await link.readState(previous: previous) else { throw ControlError.unreachable }
         Store.update { $0.state = state }
@@ -35,7 +45,7 @@ enum SoundbarControl {
     /// Makes one or more changes, switching the soundbar on first if needed.
     @discardableResult
     static func perform(_ changes: [SoundbarChange], wakeIfNeeded: Bool = true) async throws -> SoundbarState {
-        let link = try currentLink()
+        let link = try await requireLink()
         let setup = Store.load()
         var state = setup.state
         let arc = SoundInput.usesARC(model: setup.soundbar?.model, current: state.input)
@@ -45,10 +55,8 @@ enum SoundbarControl {
         }
         if wakeIfNeeded, !changes.contains(where: { $0.field == "power" }) {
             if let on = try? await link.power(), !on {
-                try? await link.apply(.power(true))
+                try? await link.wake()
                 state.power = true
-                // The soundbar needs a moment to wake before it takes other settings.
-                try? await Task.sleep(for: .seconds(2))
             }
         }
         do {
@@ -73,7 +81,7 @@ enum SoundbarControl {
     /// Volume up or down by the saved step. Reads the current volume first so it never jumps.
     @discardableResult
     static func nudgeVolume(up: Bool, by step: Int? = nil) async throws -> SoundbarState {
-        let link = try currentLink()
+        let link = try await requireLink()
         let amount = step ?? Store.load().volumeStep
         guard let current = try? await link.int(SoundbarLink.Path.volume) else { throw ControlError.unreachable }
         return try await perform([.volume(current + (up ? amount : -amount))], wakeIfNeeded: false)
@@ -81,14 +89,14 @@ enum SoundbarControl {
 
     @discardableResult
     static func togglePower() async throws -> SoundbarState {
-        let link = try currentLink()
+        let link = try await requireLink()
         guard let on = try? await link.power() else { throw ControlError.unreachable }
         return try await perform([.power(!on)], wakeIfNeeded: false)
     }
 
     @discardableResult
     static func toggleMute() async throws -> SoundbarState {
-        let link = try currentLink()
+        let link = try await requireLink()
         guard let muted = try? await link.bool(SoundbarLink.Path.mute) else { throw ControlError.unreachable }
         return try await perform([.muted(!muted)], wakeIfNeeded: false)
     }

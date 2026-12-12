@@ -23,6 +23,7 @@ final class SoundbarModel {
     private(set) var eqStep: Double = UserDefaults.standard.double(forKey: "eqStep") == 0.5 ? 0.5 : 1
     var state = SoundbarState()
     private(set) var connection: Connection = .connecting
+    private(set) var isOnWiFi = true
 
     // Finding the soundbar
     private(set) var isSearching = false
@@ -47,12 +48,23 @@ final class SoundbarModel {
     private var volumeSave: Task<Void, Never>?
     /// Each field's newest change, so a fast slider sends only its latest value, not every step.
     private var sendGeneration: [String: Int] = [:]
+    /// Recent HTTP round-trip time, used to adapt slider drag throttling to the LAN/Wi-Fi speed.
+    private var lastRTT: TimeInterval = 0.05
+    private var isActive = false
+    private var lastNetworkStatus: NetworkMonitor.Status?
 
     private init() {
         load()
+        NetworkMonitor.shared.observe { [weak self] status in
+            Task { @MainActor [weak self] in
+                self?.handleNetwork(status)
+            }
+        }
     }
 
     var link: SoundbarLink? { soundbar.map { SoundbarLink(host: $0.host) } }
+    private var canReachNetwork: Bool { isOnWiFi || (link?.isLoopback ?? false) }
+    private var dragThrottle: TimeInterval { min(0.25, max(0.08, lastRTT * 2)) }
 
     func load() {
         let setup = Store.load()
@@ -65,6 +77,7 @@ final class SoundbarModel {
     // MARK: Staying up to date
 
     func appBecameActive() {
+        isActive = true
         // Coming back (even just from Control Centre) mustn't snap the controls back to an older
         // saved reading: only take the saved one if a widget or Siri changed it since.
         let setup = Store.load()
@@ -73,7 +86,11 @@ final class SoundbarModel {
         volumeStep = setup.volumeStep
         if (setup.state.updated ?? .distantPast) > (state.updated ?? .distantPast) { merge(setup.state) }
         needsFullRead = true
-        startPolling()
+        if !canReachNetwork && !Demo.isDemo {
+            connection = .unreachable
+        } else {
+            startPolling()
+        }
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
             await self?.checkHalfSteps()
@@ -81,14 +98,48 @@ final class SoundbarModel {
     }
 
     func appWentToBackground() {
+        isActive = false
         pollTask?.cancel()
         pollTask = nil
         saveState()
     }
 
+    private func handleNetwork(_ status: NetworkMonitor.Status) {
+        guard !Demo.isDemo else { return }
+        let previous = lastNetworkStatus
+        lastNetworkStatus = status
+        isOnWiFi = status.isOnWiFi
+
+        if !canReachNetwork {
+            pollTask?.cancel()
+            pollTask = nil
+            for task in sendTasks.values { task.cancel() }
+            sendTasks.removeAll()
+            if soundbar != nil { connection = .unreachable }
+            return
+        }
+
+        // First path confirmation: keep any refresh appBecameActive() already started.
+        guard let previous else {
+            if isActive && soundbar != nil && pollTask == nil { startPolling() }
+            return
+        }
+
+        let becameWiFi = !previous.isOnWiFi && status.isOnWiFi
+        let ipChanged = status.localIP != nil && status.localIP != previous.localIP
+        if becameWiFi || ipChanged {
+            failures = 0
+            needsFullRead = true
+            if isActive && soundbar != nil {
+                if connection == .unreachable { connection = .connecting }
+                startPolling()
+            }
+        }
+    }
+
     func startPolling() {
         pollTask?.cancel()
-        guard soundbar != nil, !Demo.isDemo else { return }
+        guard soundbar != nil, !Demo.isDemo, canReachNetwork else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshNow(everything: false)
@@ -105,6 +156,10 @@ final class SoundbarModel {
 
     func refreshNow(everything: Bool = true) async {
         guard let link, !Demo.isDemo else { return }
+        guard canReachNetwork else {
+            connection = .unreachable
+            return
+        }
         // The equaliser and speaker levels every fourth reading (about every 10 seconds), and
         // straight after opening the app or the soundbar switching on.
         let full = everything || needsFullRead || polls % 4 == 0
@@ -175,34 +230,78 @@ final class SoundbarModel {
 
     // MARK: Changes
 
-    /// Shows the change at once, then sends it. `smooth` waits a moment for a slider to settle.
-    func set(_ change: SoundbarChange, smooth: Bool = false) {
-        change.apply(to: &state)
-        state.updated = .now
-        if case .power(true) = change { needsFullRead = true }
+    /// Shows the change at once, then sends it. `smooth` throttles active slider drags to the
+    /// recent RTT; `isFinal` cancels any pending delay and dispatches immediately on finger lift.
+    func set(_ change: SoundbarChange, smooth: Bool = false, isFinal: Bool = false) {
+        if !Demo.isDemo && !canReachNetwork {
+            problem = SoundbarControl.ControlError.notOnWiFi.errorDescription
+            return
+        }
         let field = change.field
-        heldUntil[field] = Date().addingTimeInterval(smooth ? 3 : 2.5)
+        let needsWake: Bool = if case .input = change, !state.power { true } else { false }
+        let previousState = state
+        if needsWake {
+            state.power = true
+            needsFullRead = true
+            heldUntil["power"] = Date().addingTimeInterval(6)
+            sendTasks["power"]?.cancel()
+            sendTasks["power"] = nil
+        }
+        change.apply(to: &state)
+        let changed = state != previousState
+        let hadPending = sendTasks[field] != nil
         // Only a send that's still waiting is cancelled; one already on its way is left to finish.
         sendTasks[field]?.cancel()
         sendTasks[field] = nil
+        if isFinal && smooth && !hadPending && !changed { return }
+        state.updated = .now
+        if case .power(true) = change { needsFullRead = true }
+        heldUntil[field] = Date().addingTimeInterval(needsWake ? 6 : (smooth ? 3 : 2.5))
         guard let link, !Demo.isDemo else { return }
-        // While a slider moves, send at most a few times a second, and always the final value.
-        let recentlySent = Date().timeIntervalSince(lastSent[field] ?? .distantPast) < 0.25
-        if smooth && recentlySent {
+        let wake = needsWake ? enqueueWake(via: link) : nil
+        // While a slider moves, adapt throttle to recent RTT; on finger lift, flush at once.
+        let interval = dragThrottle
+        let elapsed = Date().timeIntervalSince(lastSent[field] ?? .distantPast)
+        if smooth && !isFinal && elapsed < interval {
+            let remaining = max(0.01, interval - elapsed)
             sendTasks[field] = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.sleep(for: .seconds(remaining))
                 if Task.isCancelled { return }
                 self?.sendTasks[field] = nil
                 self?.lastSent[field] = Date()
-                self?.send(change, via: link)
+                self?.send(change, via: link, afterWake: wake)
             }
         } else {
             lastSent[field] = Date()
-            send(change, via: link)
+            send(change, via: link, afterWake: wake)
         }
     }
 
-    private func send(_ change: SoundbarChange, via link: SoundbarLink) {
+    private func enqueueWake(via link: SoundbarLink) -> Task<Bool, Never> {
+        let generation = (sendGeneration["power"] ?? 0) + 1
+        sendGeneration["power"] = generation
+        let previous = sendChain
+        let wakeTask = Task<Bool, Never> { [weak self] in
+            await previous?.value
+            guard self?.sendGeneration["power"] == generation else { return false }
+            do {
+                try await link.wake()
+                guard let self, self.sendGeneration["power"] == generation else { return false }
+                self.heldUntil["power"] = Date().addingTimeInterval(2)
+                self.saveState()
+                return true
+            } catch {
+                guard let self, self.sendGeneration["power"] == generation else { return false }
+                self.problem = "Couldn't reach the soundbar."
+                self.heldUntil["power"] = nil
+                return false
+            }
+        }
+        sendChain = Task { _ = await wakeTask.value }
+        return wakeTask
+    }
+
+    private func send(_ change: SoundbarChange, via link: SoundbarLink, afterWake wake: Task<Bool, Never>? = nil) {
         let field = change.field
         let generation = (sendGeneration[field] ?? 0) + 1
         sendGeneration[field] = generation
@@ -210,12 +309,22 @@ final class SoundbarModel {
         let previous = sendChain
         sendChain = Task { [weak self] in
             await previous?.value
+            if let wake, await !wake.value {
+                guard let self, self.sendGeneration[field] == generation else { return }
+                self.heldUntil[field] = nil
+                return
+            }
             // A newer value for the same setting is already queued behind this one: skip this step.
             guard self?.sendGeneration[field] == generation else { return }
             do {
+                let started = ContinuousClock.now
                 try await link.apply(change)
+                let elapsed = started.duration(to: .now)
+                let rtt = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+                guard let self else { return }
+                self.lastRTT = rtt
                 // A newer value is waiting behind this one: leave the hold and saving to it.
-                guard let self, self.sendGeneration[field] == generation, self.sendTasks[field] == nil else { return }
+                guard self.sendGeneration[field] == generation, self.sendTasks[field] == nil else { return }
                 self.heldUntil[field] = Date().addingTimeInterval(1.5)
                 // Widgets show power, mode, volume and mute; the Control Centre buttons power and mute.
                 switch change {
@@ -243,17 +352,31 @@ final class SoundbarModel {
     }
 
     func apply(_ preset: Preset) {
+        if !Demo.isDemo && !canReachNetwork {
+            problem = SoundbarControl.ControlError.notOnWiFi.errorDescription
+            return
+        }
+        let needsWake = !state.power
+        let hold: TimeInterval = needsWake ? 6 : 4
+        if needsWake {
+            state.power = true
+            needsFullRead = true
+            heldUntil["power"] = Date().addingTimeInterval(hold)
+            sendTasks["power"]?.cancel()
+            sendTasks["power"] = nil
+        }
         for change in preset.changes { change.apply(to: &state) }
         state.updated = .now
         for change in preset.changes {
-            heldUntil[change.field] = Date().addingTimeInterval(4)
+            heldUntil[change.field] = Date().addingTimeInterval(hold)
             // A slider step still waiting to go out mustn't land after the preset.
             sendTasks[change.field]?.cancel()
             sendTasks[change.field] = nil
         }
         guard let link, !Demo.isDemo else { return }
+        let wake = needsWake ? enqueueWake(via: link) : nil
         // One at a time, in order: the sound mode goes first.
-        for change in preset.changes { send(change, via: link) }
+        for change in preset.changes { send(change, via: link, afterWake: wake) }
     }
 
     // MARK: Presets

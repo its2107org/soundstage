@@ -133,9 +133,10 @@ struct VolumeSlider: View {
     var value: Int
     var muted: Bool
     var tint: Color
-    var onChange: (Int) -> Void
+    var onChange: (Int, Bool) -> Void
 
     @State private var dragStart: Int?
+    @State private var lastDragged: Int?
 
     var body: some View {
         GeometryReader { geo in
@@ -165,9 +166,22 @@ struct VolumeSlider: View {
                         if dragStart == nil { dragStart = value }
                         let delta = Int((drag.translation.width / max(1, geo.size.width) * 100).rounded())
                         let next = min(100, max(0, start + delta))
-                        if next != value { onChange(next) }
+                        if next != value {
+                            lastDragged = next
+                            onChange(next, false)
+                        }
                     }
-                    .onEnded { _ in dragStart = nil }
+                    .onEnded { drag in
+                        if let start = dragStart {
+                            let delta = Int((drag.translation.width / max(1, geo.size.width) * 100).rounded())
+                            let final = min(100, max(0, start + delta))
+                            if final != start || lastDragged != nil {
+                                onChange(final, true)
+                            }
+                        }
+                        dragStart = nil
+                        lastDragged = nil
+                    }
             )
             .animation(.interactiveSpring(response: 0.25, dampingFraction: 0.9), value: value)
         }
@@ -177,8 +191,8 @@ struct VolumeSlider: View {
         .accessibilityValue("\(value)")
         .accessibilityAdjustableAction { direction in
             switch direction {
-            case .increment: onChange(min(100, value + 2))
-            case .decrement: onChange(max(0, value - 2))
+            case .increment: onChange(min(100, value + 2), true)
+            case .decrement: onChange(max(0, value - 2), true)
             @unknown default: break
             }
         }
@@ -194,9 +208,10 @@ struct BandSlider: View {
     var range: ClosedRange<Double>
     var step: Double = 1
     var tint: Color
-    var onChange: (Double) -> Void
+    var onChange: (Double, Bool) -> Void
 
     @State private var dragStart: Double?
+    @State private var lastDragged: Double?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -230,9 +245,22 @@ struct BandSlider: View {
                             if dragStart == nil { dragStart = value }
                             let delta = -Double(drag.translation.height / max(1, height)) * span
                             let next = min(range.upperBound, max(range.lowerBound, ((start + delta) / step).rounded() * step))
-                            if next != value { onChange(next) }
+                            if next != value {
+                                lastDragged = next
+                                onChange(next, false)
+                            }
                         }
-                        .onEnded { _ in dragStart = nil }
+                        .onEnded { drag in
+                            if let start = dragStart {
+                                let delta = -Double(drag.translation.height / max(1, height)) * span
+                                let final = min(range.upperBound, max(range.lowerBound, ((start + delta) / step).rounded() * step))
+                                if final != start || lastDragged != nil {
+                                    onChange(final, true)
+                                }
+                            }
+                            dragStart = nil
+                            lastDragged = nil
+                        }
                 )
                 .animation(.interactiveSpring(response: 0.25, dampingFraction: 0.9), value: value)
             }
@@ -247,8 +275,8 @@ struct BandSlider: View {
         .accessibilityValue("\(signed(value)) decibels")
         .accessibilityAdjustableAction { direction in
             switch direction {
-            case .increment: onChange(min(range.upperBound, value + step))
-            case .decrement: onChange(max(range.lowerBound, value - step))
+            case .increment: onChange(min(range.upperBound, value + step), true)
+            case .decrement: onChange(max(range.lowerBound, value - step), true)
             @unknown default: break
             }
         }

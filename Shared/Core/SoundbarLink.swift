@@ -9,6 +9,17 @@ import Foundation
 /// like "cinemaPostProcessorMode").
 struct SoundbarLink: Sendable {
     let host: String
+    let session: URLSession
+
+    init(host: String, session: URLSession = SoundbarLink.session) {
+        self.host = host
+        self.session = session
+    }
+
+    var isLoopback: Bool {
+        let bare = host.split(separator: ":").first.map(String.init) ?? host
+        return bare == "127.0.0.1" || bare == "localhost" || host == "::1" || host.hasPrefix("[::1]")
+    }
 
     /// Set by the screenshot mode so nothing tries to reach a real soundbar.
     nonisolated(unsafe) static var offline = false
@@ -75,7 +86,13 @@ struct SoundbarLink: Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await Self.session.data(for: request)
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code == .networkConnectionLost {
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                throw LinkError.unreachable
+            }
         } catch {
             throw LinkError.unreachable
         }
@@ -83,16 +100,25 @@ struct SoundbarLink: Sendable {
         return try Self.unwrap(data)
     }
 
-    func set(_ path: String, _ value: [String: Any], role: String = "value") async throws {
+    func set(_ path: String, _ value: [String: Any], role: String = "value", timeout: TimeInterval = 3) async throws {
         if Self.offline { throw LinkError.unreachable }
         guard let url = URL(string: base + "/api/setData") else { throw LinkError.badReply }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["path": path, "roles": role, "value": value])
         let response: URLResponse
         do {
-            (_, response) = try await Self.session.data(for: request)
+            (_, response) = try await session.data(for: request)
+        } catch let error as URLError where error.code == .networkConnectionLost {
+            // Embedded LAN servers drop idle HTTP/1.1 keep-alive connections; every setData payload
+            // sets an absolute value, so retrying once on a fresh connection is safe.
+            do {
+                (_, response) = try await session.data(for: request)
+            } catch {
+                throw LinkError.unreachable
+            }
         } catch {
             throw LinkError.unreachable
         }
@@ -241,6 +267,20 @@ struct SoundbarLink: Sendable {
     }
 
     // MARK: Changes
+
+    /// Switches the soundbar on and polls until it reports online (capped so a slow wakeup never
+    /// stalls follow-up settings).
+    func wake(maxWait: TimeInterval = 3.0) async throws {
+        try await apply(.power(true))
+        let start = ContinuousClock.now
+        let deadline = start + .seconds(maxWait)
+        // It reports "on" a moment before it takes other settings, so give it at least a second.
+        let earliest = start + .milliseconds(1200)
+        while ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(200))
+            if ContinuousClock.now >= earliest, (try? await power()) == true { return }
+        }
+    }
 
     func apply(_ change: SoundbarChange) async throws {
         switch change {

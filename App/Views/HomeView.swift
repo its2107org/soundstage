@@ -21,12 +21,16 @@ struct HomeView: View {
                             UnreachableCard()
                         case (_, false):
                             OffCard()
+                            if !model.presets.isEmpty {
+                                presetsRow(title: "Turn on with a preset", showNew: false, highlightSelected: false)
+                            }
+                            inputCard(title: "Turn on with an input", highlightSelected: false)
                         default:
                             volumeCard
-                            presetsRow
+                            presetsRow(title: "Presets", showNew: true, highlightSelected: true)
                                 .id("presets")
                             modesCard
-                            inputCard
+                            inputCard(title: "Input", highlightSelected: true)
                             clarityCard
                             equaliserCard
                                 .id("eq")
@@ -38,6 +42,7 @@ struct HomeView: View {
                     .padding(.bottom, 40)
                     .animation(.smooth(duration: 0.35), value: state.power)
                     .animation(.smooth(duration: 0.35), value: model.connection)
+                    .animation(.smooth(duration: 0.35), value: model.isOnWiFi)
                 }
                 .scrollIndicators(.hidden)
                 .scrollEdgeEffectStyle(.soft, for: .top)
@@ -109,7 +114,7 @@ struct HomeView: View {
         let name = model.soundbar?.model.replacingOccurrences(of: "Klipsch ", with: "") ?? ""
         switch model.connection {
         case .connecting: return "Connecting…"
-        case .unreachable: return "Not reachable"
+        case .unreachable: return model.isOnWiFi ? "Not reachable" : "Not on Wi-Fi"
         case .connected:
             return state.power ? [name, state.inputTitle, state.modeTitle].filter { !$0.isEmpty }.joined(separator: " · ")
                                : [name, "Standby"].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -139,7 +144,9 @@ struct HomeView: View {
                 RoundIconButton(symbol: "plus") { model.nudgeVolume(2) }
                     .accessibilityLabel("Louder")
             }
-            VolumeSlider(value: state.volume, muted: state.muted, tint: tint) { model.set(.volume($0), smooth: true) }
+            VolumeSlider(value: state.volume, muted: state.muted, tint: tint) { value, final in
+                model.set(.volume(value), smooth: true, isFinal: final)
+            }
             Button {
                 model.set(.muted(!state.muted))
             } label: {
@@ -158,16 +165,17 @@ struct HomeView: View {
 
     // MARK: Presets
 
-    private var presetsRow: some View {
+    private func presetsRow(title: String, showNew: Bool, highlightSelected: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Presets")
+            Text(title)
                 .font(.headline)
                 .padding(.horizontal, 4)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(model.presets) { preset in
                         Button { model.apply(preset) } label: {
-                            Chip(title: preset.name, symbol: preset.symbol, selected: model.matches(preset), tint: tint)
+                            Chip(title: preset.name, symbol: preset.symbol,
+                                 selected: highlightSelected && model.matches(preset), tint: tint)
                         }
                         .buttonStyle(PressableStyle())
                         .contextMenu {
@@ -175,10 +183,12 @@ struct HomeView: View {
                             Button(role: .destructive) { model.deletePreset(preset) } label: { Label("Delete", systemImage: "trash") }
                         }
                     }
-                    Button { router.sheet = .newPreset } label: {
-                        Chip(title: model.presets.isEmpty ? "Save this sound" : "New", symbol: "plus", selected: false)
+                    if showNew {
+                        Button { router.sheet = .newPreset } label: {
+                            Chip(title: model.presets.isEmpty ? "Save this sound" : "New", symbol: "plus", selected: false)
+                        }
+                        .buttonStyle(PressableStyle())
                     }
-                    .buttonStyle(PressableStyle())
                 }
                 .padding(.horizontal, 4)
                 .padding(.vertical, 2)
@@ -218,18 +228,21 @@ struct HomeView: View {
 
     // MARK: Input
 
-    private var inputCard: some View {
-        Card("Input") {
+    private func inputCard(title: String, highlightSelected: Bool) -> some View {
+        Card(title) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    if let current = state.soundInput, !current.isSelectable {
-                        Chip(title: current.title, symbol: current.symbol, selected: true, tint: tint)
-                    } else if state.soundInput == nil {
-                        Chip(title: state.inputTitle, symbol: "dot.radiowaves.left.and.right", selected: true, tint: tint)
+                    if highlightSelected {
+                        if let current = state.soundInput, !current.isSelectable {
+                            Chip(title: current.title, symbol: current.symbol, selected: true, tint: tint)
+                        } else if state.soundInput == nil {
+                            Chip(title: state.inputTitle, symbol: "dot.radiowaves.left.and.right", selected: true, tint: tint)
+                        }
                     }
                     ForEach(SoundInput.choices(arc: SoundInput.usesARC(model: model.soundbar?.model, current: state.input))) { input in
                         Button { model.set(.input(input)) } label: {
-                            Chip(title: input.title, symbol: input.symbol, selected: state.input == input.rawValue, tint: tint)
+                            Chip(title: input.title, symbol: input.symbol,
+                                 selected: highlightSelected && state.input == input.rawValue, tint: tint)
                         }
                         .buttonStyle(PressableStyle())
                     }
@@ -280,9 +293,15 @@ struct HomeView: View {
             }
         )) {
             HStack(spacing: 4) {
-                BandSlider(title: "Bass", value: state.bass, range: Equaliser.range, step: model.eqStep, tint: tint) { model.set(.bass($0), smooth: true) }
-                BandSlider(title: "Mid", value: state.mid, range: Equaliser.range, step: model.eqStep, tint: tint) { model.set(.mid($0), smooth: true) }
-                BandSlider(title: "Treble", value: state.treble, range: Equaliser.range, step: model.eqStep, tint: tint) { model.set(.treble($0), smooth: true) }
+                BandSlider(title: "Bass", value: state.bass, range: Equaliser.range, step: model.eqStep, tint: tint) { value, final in
+                    model.set(.bass(value), smooth: true, isFinal: final)
+                }
+                BandSlider(title: "Mid", value: state.mid, range: Equaliser.range, step: model.eqStep, tint: tint) { value, final in
+                    model.set(.mid(value), smooth: true, isFinal: final)
+                }
+                BandSlider(title: "Treble", value: state.treble, range: Equaliser.range, step: model.eqStep, tint: tint) { value, final in
+                    model.set(.treble(value), smooth: true, isFinal: final)
+                }
             }
             .padding(.vertical, 4)
             .sensoryFeedback(.selection, trigger: state.bass)
@@ -335,7 +354,12 @@ struct HomeView: View {
                     }
                     Slider(value: Binding(get: { Double(value) },
                                           set: { model.set(.level(key, Int($0.rounded())), smooth: true) }),
-                           in: Double(Channel.range.lowerBound)...Double(Channel.range.upperBound), step: 1)
+                           in: Double(Channel.range.lowerBound)...Double(Channel.range.upperBound), step: 1,
+                           onEditingChanged: { editing in
+                               if !editing {
+                                   model.set(.level(key, model.state.levels[key] ?? value), smooth: true, isFinal: true)
+                               }
+                           })
                         .tint(tint)
                         .accessibilityLabel(Channel.title(key))
                 }
@@ -383,52 +407,63 @@ private struct UnreachableCard: View {
     var body: some View {
         Card {
             VStack(spacing: 16) {
-                Image(systemName: "wifi.exclamationmark")
+                Image(systemName: model.isOnWiFi ? "wifi.exclamationmark" : "wifi.slash")
                     .font(.system(size: 44, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .symbolEffect(.pulse, isActive: retrying)
                 VStack(spacing: 6) {
-                    Text("Can't reach \(model.soundbar?.displayName ?? "the soundbar")")
-                        .font(.title3.weight(.semibold))
-                        .multilineTextAlignment(.center)
-                    Text("Check it's plugged in and that this phone is on the same Wi-Fi.")
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                HStack(spacing: 10) {
-                    Button {
-                        Task {
-                            retrying = true
-                            await model.refreshNow()
-                            retrying = false
-                        }
-                    } label: {
-                        Text("Try again")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
+                    if model.isOnWiFi {
+                        Text("Can't reach \(model.soundbar?.displayName ?? "the soundbar")")
+                            .font(.title3.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                        Text("Check it's plugged in and that this phone is on the same Wi-Fi.")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Text("Not on Wi-Fi")
+                            .font(.title3.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                        Text("Connect to your home Wi-Fi to control \(model.soundbar?.displayName ?? "the soundbar").")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
-                    Button {
-                        Task {
-                            retrying = true
-                            await model.search()
-                            if let first = model.found.first(where: { $0.serial == model.soundbar?.serial }) ?? model.found.first {
-                                await model.choose(first)
+                }
+                if model.isOnWiFi {
+                    HStack(spacing: 10) {
+                        Button {
+                            Task {
+                                retrying = true
+                                await model.refreshNow()
+                                retrying = false
                             }
-                            retrying = false
+                        } label: {
+                            Text("Try again")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 48)
                         }
-                    } label: {
-                        Text("Find it again")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        Button {
+                            Task {
+                                retrying = true
+                                await model.search()
+                                if let first = model.found.first(where: { $0.serial == model.soundbar?.serial }) ?? model.found.first {
+                                    await model.choose(first)
+                                }
+                                retrying = false
+                            }
+                        } label: {
+                            Text("Find it again")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 48)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
                     }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
+                    .disabled(retrying)
                 }
-                .disabled(retrying)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 20)

@@ -6,6 +6,16 @@ import Network
 /// First it listens for soundbars announcing themselves (they announce as cast and AirPlay
 /// speakers), then, if that finds nothing, it asks every address on the network directly.
 enum Discovery {
+    /// Separate short-timeout session so 48-wide subnet scans never contend with live controls.
+    private static let scanSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 1.2
+        config.timeoutIntervalForResource = 1.5
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     static func find(progress: (@Sendable (String) -> Void)? = nil) async -> [SoundbarInfo] {
         progress?("Listening for your soundbar…")
         var found = await viaAnnouncements(seconds: 4)
@@ -26,7 +36,7 @@ enum Discovery {
         let hosts = await announcedHosts(seconds: seconds)
         return await withTaskGroup(of: SoundbarInfo?.self) { group in
             for host in hosts {
-                group.addTask { await SoundbarLink(host: host).identify() }
+                group.addTask { await SoundbarLink(host: host, session: scanSession).identify(timeout: 1.5) }
             }
             var result: [SoundbarInfo] = []
             for await info in group { if let info { result.append(info) } }
@@ -133,12 +143,12 @@ enum Discovery {
             let parallel = 48
             for _ in 0..<parallel {
                 guard let address = iterator.next() else { break }
-                group.addTask { await SoundbarLink(host: address).identify(timeout: 1.5) }
+                group.addTask { await SoundbarLink(host: address, session: scanSession).identify(timeout: 1.2) }
             }
             for await info in group {
                 if let info { result.append(info) }
                 if let address = iterator.next() {
-                    group.addTask { await SoundbarLink(host: address).identify(timeout: 1.5) }
+                    group.addTask { await SoundbarLink(host: address, session: scanSession).identify(timeout: 1.2) }
                 }
             }
             return result
