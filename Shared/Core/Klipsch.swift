@@ -259,14 +259,16 @@ struct Preset: Codable, Identifiable, Hashable, Sendable {
     var levels: [String: Int]?
     var volume: Int?
 
+    /// Fixed IDs, so the app, widgets and Control Centre buttons agree on the built-in presets
+    /// even before any preset is edited and saved.
     static let defaults: [Preset] = [
-        Preset(name: "Film", symbol: "film.fill", mode: .movie, night: .off, dialogue: .off,
+        Preset(id: UUID(uuidString: "5D5A0000-0000-4000-8000-000000000001")!, name: "Film", symbol: "film.fill", mode: .movie, night: .off, dialogue: .off,
                bass: 2, mid: 0, treble: 0, levels: ["sub": 2]),
-        Preset(name: "Late night", symbol: "moon.stars.fill", mode: .movie, night: .high, dialogue: .medium,
+        Preset(id: UUID(uuidString: "5D5A0000-0000-4000-8000-000000000002")!, name: "Late night", symbol: "moon.stars.fill", mode: .movie, night: .high, dialogue: .medium,
                bass: -2, mid: 1, treble: 0, levels: ["sub": -3]),
-        Preset(name: "Music", symbol: "music.note", mode: .music, night: .off, dialogue: .off,
+        Preset(id: UUID(uuidString: "5D5A0000-0000-4000-8000-000000000003")!, name: "Music", symbol: "music.note", mode: .music, night: .off, dialogue: .off,
                bass: 0, mid: 0, treble: 0, levels: ["sub": 0]),
-        Preset(name: "Sport", symbol: "sportscourt.fill", mode: .standard, night: .off, dialogue: .low,
+        Preset(id: UUID(uuidString: "5D5A0000-0000-4000-8000-000000000004")!, name: "Sport", symbol: "sportscourt.fill", mode: .standard, night: .off, dialogue: .low,
                bass: 0, mid: 1, treble: 1)
     ]
 

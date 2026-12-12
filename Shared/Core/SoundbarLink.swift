@@ -184,10 +184,35 @@ struct SoundbarLink: Sendable {
 
     /// Reads everything at once. Anything that fails keeps its previous value; if the soundbar
     /// doesn't answer at all, this throws.
-    func readState(previous: SoundbarState = SoundbarState()) async throws -> SoundbarState {
+    /// `everything: false` skips the equaliser and speaker levels (rarely changed elsewhere), and in
+    /// standby only the power is read, so the soundbar's small web server stays free for taps.
+    func readState(previous: SoundbarState = SoundbarState(), everything: Bool = true) async throws -> SoundbarState {
         let isOn = try await power()
         var state = previous
         state.power = isOn
+        guard isOn || everything else {
+            state.updated = .now
+            return state
+        }
+        // Just switched on: read everything once.
+        if !everything && previous.power {
+            async let volume = try? int(Path.volume)
+            async let muted = try? bool(Path.mute)
+            async let input = try? named(Path.input, "cinemaPhysicalAudioInput")
+            async let mode = try? named(Path.mode, "cinemaPostProcessorMode")
+            async let night = try? named(Path.night, "cinemaNightMode")
+            async let dialogue = try? named(Path.dialogue, "cinemaDialogMode")
+            async let display = try? named(Path.display, "cinemaLEDMode")
+            if let v = await volume { state.volume = v }
+            if let v = await muted { state.muted = v }
+            if let v = await input { state.input = v }
+            if let v = await mode { state.mode = v }
+            if let v = await night { state.night = v }
+            if let v = await dialogue { state.dialogue = v }
+            if let v = await display { state.display = v }
+            state.updated = .now
+            return state
+        }
         async let volume = try? int(Path.volume)
         async let muted = try? bool(Path.mute)
         async let input = try? named(Path.input, "cinemaPhysicalAudioInput")

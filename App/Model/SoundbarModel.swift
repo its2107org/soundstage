@@ -40,6 +40,9 @@ final class SoundbarModel {
     private var lastSent: [String: Date] = [:]
     private var sendChain: Task<Void, Never>?
     private var failures = 0
+    private var polls = 0
+    /// Each field's newest change, so a fast slider sends only its latest value, not every step.
+    private var sendGeneration: [String: Int] = [:]
 
     private init() {
         load()
@@ -58,7 +61,11 @@ final class SoundbarModel {
     // MARK: Staying up to date
 
     func appBecameActive() {
+        // Coming back (even just from Control Centre) mustn't snap the controls back to an older
+        // saved reading: only take the saved one if a widget or Siri changed it since.
+        let live = state
         load()
+        if (state.updated ?? .distantPast) <= (live.updated ?? .distantPast) { state = live }
         startPolling()
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
@@ -77,17 +84,26 @@ final class SoundbarModel {
         guard soundbar != nil, !Demo.isDemo else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshNow()
-                let delay: Double = (self?.connection == .unreachable) ? 6 : 2.5
+                await self?.refreshNow(everything: false)
+                let delay: Double
+                switch (self?.connection, self?.state.power) {
+                case (.unreachable?, _): delay = 6
+                case (_, false?): delay = 5      // standby: just watch for it switching on
+                default: delay = 2.5
+                }
                 try? await Task.sleep(for: .seconds(delay))
             }
         }
     }
 
-    func refreshNow() async {
+    func refreshNow(everything: Bool = true) async {
         guard let link, !Demo.isDemo else { return }
+        polls += 1
+        // The equaliser and speaker levels every fourth reading (about every 10 seconds), and
+        // straight after the soundbar switches on.
+        let full = everything || polls % 4 == 1
         do {
-            let fresh = try await link.readState(previous: state)
+            let fresh = try await link.readState(previous: state, everything: full)
             merge(fresh)
             failures = 0
             connection = .connected
@@ -115,7 +131,10 @@ final class SoundbarModel {
         if held("mid") { merged.mid = state.mid }
         if held("treble") { merged.treble = state.treble }
         for key in state.levels.keys where held("level-\(key)") { merged.levels[key] = state.levels[key] }
+        // The reading time alone isn't a change: don't redraw the screen just for that.
+        merged.updated = state.updated
         if merged != state {
+            merged.updated = fresh.updated
             let widgetsCare = merged.power != state.power || merged.volume != state.volume || merged.muted != state.muted
                 || merged.mode != state.mode
             state = merged
@@ -159,15 +178,22 @@ final class SoundbarModel {
 
     private func send(_ change: SoundbarChange, via link: SoundbarLink) {
         let field = change.field
+        let generation = (sendGeneration[field] ?? 0) + 1
+        sendGeneration[field] = generation
         // Changes go out one after another so the soundbar always ends on the latest one.
         let previous = sendChain
         sendChain = Task { [weak self] in
             await previous?.value
+            // A newer value for the same setting is already queued behind this one: skip this step.
+            guard self?.sendGeneration[field] == generation else { return }
             do {
                 try await link.apply(change)
                 self?.heldUntil[field] = Date().addingTimeInterval(1.5)
-                if case .power = change { self?.saveState() }
-                if case .mode = change { self?.saveState() }
+                // Widgets and the Control Centre button show power, mode, volume and mute.
+                switch change {
+                case .power, .mode, .volume, .muted: self?.saveState()
+                default: break
+                }
             } catch {
                 self?.problem = "Couldn't reach the soundbar."
                 self?.heldUntil[field] = nil
