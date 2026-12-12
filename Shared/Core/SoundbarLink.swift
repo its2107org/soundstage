@@ -190,12 +190,13 @@ struct SoundbarLink: Sendable {
         let isOn = try await power()
         var state = previous
         state.power = isOn
-        guard isOn || everything else {
+        // In standby only the power matters (the app shows just the "switch on" card).
+        guard isOn else {
             state.updated = .now
             return state
         }
-        // Just switched on: read everything once.
-        if !everything && previous.power {
+        // A light reading skips the equaliser and speaker levels.
+        if !everything {
             async let volume = try? int(Path.volume)
             async let muted = try? bool(Path.mute)
             async let input = try? named(Path.input, "cinemaPhysicalAudioInput")

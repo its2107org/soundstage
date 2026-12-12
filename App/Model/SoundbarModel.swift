@@ -41,6 +41,10 @@ final class SoundbarModel {
     private var sendChain: Task<Void, Never>?
     private var failures = 0
     private var polls = 0
+    /// Set when the next reading should include everything (opening, switching on, a new soundbar).
+    private var needsFullRead = true
+    /// A waiting save of the volume, so a slider drag saves (and updates widgets) once it settles.
+    private var volumeSave: Task<Void, Never>?
     /// Each field's newest change, so a fast slider sends only its latest value, not every step.
     private var sendGeneration: [String: Int] = [:]
 
@@ -63,9 +67,12 @@ final class SoundbarModel {
     func appBecameActive() {
         // Coming back (even just from Control Centre) mustn't snap the controls back to an older
         // saved reading: only take the saved one if a widget or Siri changed it since.
-        let live = state
-        load()
-        if (state.updated ?? .distantPast) <= (live.updated ?? .distantPast) { state = live }
+        let setup = Store.load()
+        soundbar = setup.soundbar
+        presets = setup.presets
+        volumeStep = setup.volumeStep
+        if (setup.state.updated ?? .distantPast) > (state.updated ?? .distantPast) { merge(setup.state) }
+        needsFullRead = true
         startPolling()
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
@@ -98,12 +105,17 @@ final class SoundbarModel {
 
     func refreshNow(everything: Bool = true) async {
         guard let link, !Demo.isDemo else { return }
-        polls += 1
         // The equaliser and speaker levels every fourth reading (about every 10 seconds), and
-        // straight after the soundbar switches on.
-        let full = everything || polls % 4 == 1
+        // straight after opening the app or the soundbar switching on.
+        let full = everything || needsFullRead || polls % 4 == 0
         do {
             let fresh = try await link.readState(previous: state, everything: full)
+            if fresh.power {
+                polls += 1
+                if full { needsFullRead = false }
+            } else {
+                needsFullRead = true
+            }
             merge(fresh)
             failures = 0
             connection = .connected
@@ -142,12 +154,23 @@ final class SoundbarModel {
         }
     }
 
-    private func saveState() {
+    private func saveState(controlsToo: Bool = true) {
         guard !Demo.isDemo else { return }
         let current = state
         Store.update { $0.state = current }
         WidgetCenter.shared.reloadAllTimelines()
-        ControlCenter.shared.reloadAllControls()
+        // The Control Centre buttons only show power, mute and presets.
+        if controlsToo { ControlCenter.shared.reloadAllControls() }
+    }
+
+    /// Saves the volume once a slider has been still for a moment, instead of on every step.
+    private func saveVolumeSoon() {
+        volumeSave?.cancel()
+        volumeSave = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            if Task.isCancelled { return }
+            self?.saveState(controlsToo: false)
+        }
     }
 
     // MARK: Changes
@@ -155,6 +178,8 @@ final class SoundbarModel {
     /// Shows the change at once, then sends it. `smooth` waits a moment for a slider to settle.
     func set(_ change: SoundbarChange, smooth: Bool = false) {
         change.apply(to: &state)
+        state.updated = .now
+        if case .power(true) = change { needsFullRead = true }
         let field = change.field
         heldUntil[field] = Date().addingTimeInterval(smooth ? 3 : 2.5)
         // Only a send that's still waiting is cancelled; one already on its way is left to finish.
@@ -167,6 +192,7 @@ final class SoundbarModel {
             sendTasks[field] = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(160))
                 if Task.isCancelled { return }
+                self?.sendTasks[field] = nil
                 self?.lastSent[field] = Date()
                 self?.send(change, via: link)
             }
@@ -188,15 +214,20 @@ final class SoundbarModel {
             guard self?.sendGeneration[field] == generation else { return }
             do {
                 try await link.apply(change)
-                self?.heldUntil[field] = Date().addingTimeInterval(1.5)
-                // Widgets and the Control Centre button show power, mode, volume and mute.
+                // A newer value is waiting behind this one: leave the hold and saving to it.
+                guard let self, self.sendGeneration[field] == generation, self.sendTasks[field] == nil else { return }
+                self.heldUntil[field] = Date().addingTimeInterval(1.5)
+                // Widgets show power, mode, volume and mute; the Control Centre buttons power and mute.
                 switch change {
-                case .power, .mode, .volume, .muted: self?.saveState()
+                case .power, .muted: self.saveState()
+                case .mode: self.saveState(controlsToo: false)
+                case .volume: self.saveVolumeSoon()
                 default: break
                 }
             } catch {
-                self?.problem = "Couldn't reach the soundbar."
-                self?.heldUntil[field] = nil
+                guard let self, self.sendGeneration[field] == generation else { return }
+                self.problem = "Couldn't reach the soundbar."
+                self.heldUntil[field] = nil
             }
         }
     }
@@ -213,7 +244,13 @@ final class SoundbarModel {
 
     func apply(_ preset: Preset) {
         for change in preset.changes { change.apply(to: &state) }
-        for change in preset.changes { heldUntil[change.field] = Date().addingTimeInterval(4) }
+        state.updated = .now
+        for change in preset.changes {
+            heldUntil[change.field] = Date().addingTimeInterval(4)
+            // A slider step still waiting to go out mustn't land after the preset.
+            sendTasks[change.field]?.cancel()
+            sendTasks[change.field] = nil
+        }
         guard let link, !Demo.isDemo else { return }
         // One at a time, in order: the sound mode goes first.
         for change in preset.changes { send(change, via: link) }
