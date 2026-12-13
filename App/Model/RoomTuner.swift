@@ -302,6 +302,7 @@ final class RoomTuner {
         guard !Task.isCancelled else { return }
         before = model.state
         raisedVolume = false
+        model.isTuning = true
         let listener = RoomListener()
         do {
             try RoomListener.prepareSession()
@@ -391,16 +392,17 @@ final class RoomTuner {
             if let input = before.soundInput, input.isSelectable { model.set(.input(input), keepAfterLeaving: true) }
             if raisedVolume { model.set(.volume(before.volume), keepAfterLeaving: true) }
         }
-        raisedVolume = false
         model.set(.bass(result.bass), keepAfterLeaving: true)
         model.set(.mid(result.mid), keepAfterLeaving: true)
         model.set(.treble(result.treble), keepAfterLeaving: true)
         if model.state.levels["sub"] != nil { model.set(.level("sub", result.sub), keepAfterLeaving: true) }
+        model.tuningEnded()
     }
 
     /// Keeps the new settings.
     func keep() {
         before = nil
+        raisedVolume = false
         phase = .ready
     }
 
@@ -417,5 +419,6 @@ final class RoomTuner {
         if let sub = before.levels["sub"] { model.set(.level("sub", sub), keepAfterLeaving: true) }
         raisedVolume = false
         self.before = nil
+        model.tuningEnded()
     }
 }

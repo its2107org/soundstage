@@ -58,8 +58,14 @@ final class SoundbarModel {
     /// Goes up whenever the app leaves the screen. Anything still queued from before is dropped,
     /// so old taps can never be replayed onto the soundbar later.
     private var sendEpoch = 0
-    /// A queued change is dropped if it has waited this long without the soundbar taking anything.
+    /// A queued change is dropped if it has waited this long without the soundbar taking anything,
     private static let staleAfter: TimeInterval = 8
+    /// or this long since the tap in any case,
+    private static let maxAge: TimeInterval = 15
+    /// or, for putting the soundbar back after a room test, this long.
+    private static let restoreMaxAge: TimeInterval = 30
+    /// Goes up when iOS ends the extra time after leaving: even put-back changes are dropped then.
+    private var restoreEpoch = 0
     /// When the soundbar last took a change.
     private var lastProgress = Date.distantPast
     /// When each setting was last changed here, so a reading that set off before it can't undo it.
@@ -99,7 +105,9 @@ final class SoundbarModel {
         soundbar = setup.soundbar
         presets = setup.presets
         volumeStep = setup.volumeStep
-        if (setup.state.updated ?? .distantPast) > (state.updated ?? .distantPast) { merge(setup.state) }
+        if let saved = setup.state.updated, saved > (state.updated ?? .distantPast) {
+            merge(setup.state, readStarted: saved)
+        }
         needsFullRead = true
         if !canReachNetwork && !Demo.isDemo {
             connection = .unreachable
@@ -118,7 +126,18 @@ final class SoundbarModel {
         pollTask = nil
         dropQueuedSends()
         if isSending { holdAwake() }
-        saveState()
+        // Mid room test the screen shows the test settings; the room test saves once it has put
+        // the soundbar back.
+        if !isTuning { saveState() }
+    }
+
+    /// Set by the room test while it has the soundbar in its test settings.
+    var isTuning = false
+
+    /// Called by the room test once it has queued putting the soundbar back.
+    func tuningEnded() {
+        isTuning = false
+        if !isActive { saveState() }
     }
 
     private func handleNetwork(_ status: NetworkMonitor.Status) {
@@ -206,7 +225,7 @@ final class SoundbarModel {
         let now = Date()
         func held(_ field: String) -> Bool {
             (pending[field] ?? 0) > 0 || (heldUntil[field] ?? .distantPast) > now
-                || (lastTap[field] ?? .distantPast) > readStarted
+                || ((lastTap[field] ?? .distantPast) > readStarted && now.timeIntervalSince(lastTap[field]!) < 10)
         }
         if held("power") { merged.power = state.power }
         if held("volume") { merged.volume = state.volume }
@@ -339,8 +358,11 @@ final class SoundbarModel {
         // Changes go out one after another so the soundbar always ends on the latest one.
         let previous = sendChain
         let epoch = sendEpoch
+        let putBackEpoch = restoreEpoch
         let queued = Date()
         began(field)
+        // Queued after leaving the screen (putting things back after a room test): stay awake for it.
+        if !isActive { holdAwake() }
         sendChain = Task { [weak self] in
             await previous?.value
             defer { self?.finished(field) }
@@ -353,8 +375,12 @@ final class SoundbarModel {
             guard self?.sendGeneration[field] == generation else { return }
             // The app has left the screen since, or the soundbar took so long that this tap is out
             // of date: drop it rather than change the soundbar out of the blue.
-            guard keepAfterLeaving || self?.isCurrent(epoch, queued) == true else {
+            let wanted = keepAfterLeaving
+                ? self?.restoreEpoch == putBackEpoch && Date().timeIntervalSince(queued) < Self.restoreMaxAge
+                : self?.isCurrent(epoch, queued) == true
+            guard wanted else {
                 self?.heldUntil[field] = nil
+                self?.lastTap[field] = nil
                 return
             }
             do {
@@ -379,6 +405,7 @@ final class SoundbarModel {
                 guard let self, self.sendGeneration[field] == generation else { return }
                 self.problem = "Couldn't reach the soundbar."
                 self.heldUntil[field] = nil
+                self.lastTap[field] = nil
             }
         }
     }
@@ -396,13 +423,20 @@ final class SoundbarModel {
     /// Still wanted: queued since the app was last on screen, and the soundbar has been taking
     /// changes (a queue stuck behind an unresponsive soundbar goes out of date).
     private func isCurrent(_ epoch: Int, _ queued: Date) -> Bool {
-        epoch == sendEpoch && Date().timeIntervalSince(max(queued, lastProgress)) < Self.staleAfter
+        let now = Date()
+        return epoch == sendEpoch && now.timeIntervalSince(queued) < Self.maxAge
+            && now.timeIntervalSince(max(queued, lastProgress)) < Self.staleAfter
     }
 
     private func holdAwake() {
         guard backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Soundbar changes") { [weak self] in
-            MainActor.assumeIsolated { self?.releaseAwake() }
+            MainActor.assumeIsolated {
+                // Out of time: nothing still queued may go out when the app next wakes.
+                self?.sendEpoch += 1
+                self?.restoreEpoch += 1
+                self?.releaseAwake()
+            }
         }
     }
 
