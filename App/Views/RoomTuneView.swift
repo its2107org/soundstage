@@ -18,8 +18,17 @@ struct RoomTuneView: View {
                 VStack(spacing: 24) {
                     switch tuner.phase {
                     case .ready: intro
-                    case .listeningToRoom: running(progress: 0, text: "Listening to the room…")
-                    case .playing(let progress): running(progress: progress, text: "Playing the test sound…")
+                    case .listeningToRoom:
+                        running(progress: 0, text: "Listening to the room…", detail: "Keep still and quiet.")
+                    case .playing(let progress, let spot):
+                        running(progress: progress, text: "Measuring spot \(spot) of \(RoomTuner.spots)…",
+                                detail: "Keep still and quiet.")
+                    case .moving(let spot, let secondsLeft, let progress):
+                        running(progress: progress, text: Self.moveText(spot),
+                                detail: "Measuring again in \(secondsLeft)…")
+                    case .raisingVolume:
+                        running(progress: 0, text: "Turning the soundbar up a little…",
+                                detail: "The test sound was too quiet. It goes back to your volume afterwards.")
                     case .done(let result): done(result)
                     case .failed(let message): failed(message)
                     }
@@ -60,7 +69,7 @@ struct RoomTuneView: View {
             VStack(alignment: .leading, spacing: 14) {
                 step(1, "Sit where you usually sit, and hold your phone at head height, pointing at the TV.")
                 step(2, "Send your phone's sound to the soundbar.")
-                step(3, "Tap Start. You'll hear a hiss for about 15 seconds.")
+                step(3, "Tap Start. You'll hear a hiss for about 40 seconds. It measures three spots: your seat, then a little to the left, then a little to the right. The screen tells you when to move.")
             }
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -97,7 +106,7 @@ struct RoomTuneView: View {
             .buttonBorderShape(.capsule)
             .disabled(!wireless)
 
-            Text("Sets bass, mid, treble and the subwoofer level. Your sound mode and input are put back afterwards.")
+            Text("Sets bass, mid, treble and the subwoofer level. Your sound mode, input and volume are put back afterwards.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -117,7 +126,12 @@ struct RoomTuneView: View {
         }
     }
 
-    private func running(progress: Double, text: String) -> some View {
+    /// Where to hold the phone for each spot after the first.
+    static func moveText(_ spot: Int) -> String {
+        spot == 2 ? "Move your phone about an arm's length to the left" : "Now about an arm's length to the right of your seat"
+    }
+
+    private func running(progress: Double, text: String, detail: String) -> some View {
         VStack(spacing: 26) {
             ZStack {
                 Circle()
@@ -136,8 +150,10 @@ struct RoomTuneView: View {
             .padding(.top, 40)
             Text(text)
                 .font(.title3.weight(.semibold))
-            Text("Keep still and quiet.")
+                .multilineTextAlignment(.center)
+            Text(detail)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
     }
 

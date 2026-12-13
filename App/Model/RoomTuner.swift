@@ -85,12 +85,29 @@ enum RoomTuning {
         }
     }
 
+    /// How far the test sound stands above the room's background noise in the middle bands, in dB.
+    static func margin(noise: [Double], ambient: [Double]) -> Double {
+        let middle = [3, 4, 5, 6, 7] // 250 Hz to 4 kHz
+        return middle.map { noise[$0] - ambient[$0] }.reduce(0, +) / Double(middle.count)
+    }
+
+    /// The test sound must be at least this far above the background noise to measure.
+    static let minimumMargin = 10.0
+
+    /// Combines measurements from several spots around the seat (averaging the sound energy, not
+    /// the dB figures), so one spot where the room happens to boom or cancel doesn't decide it.
+    static func average(_ spots: [[Double]]) -> [Double] {
+        guard let first = spots.first else { return [] }
+        return first.indices.map { band in
+            let energy = spots.map { pow(10, $0[band] / 10) }.reduce(0, +) / Double(spots.count)
+            return 10 * log10(max(energy, 1e-20))
+        }
+    }
+
     /// Turns measured band levels (test sound playing, and silence) into settings.
     static func corrections(noise: [Double], ambient: [Double]) throws -> Result {
         // The test sound must be well above the room's background noise in the middle bands.
-        let middle = [3, 4, 5, 6, 7] // 250 Hz to 4 kHz
-        let margin = middle.map { noise[$0] - ambient[$0] }.reduce(0, +) / Double(middle.count)
-        guard margin >= 10 else { throw TuneError.tooQuiet }
+        guard margin(noise: noise, ambient: ambient) >= minimumMargin else { throw TuneError.tooQuiet }
 
         let reference = [3, 4, 5, 6].map { noise[$0] }.reduce(0, +) / 4 // 250 Hz to 2 kHz
         let response = noise.map { $0 - reference }
@@ -100,7 +117,10 @@ enum RoomTuning {
         func setting(_ deviation: Double, scale: Double, range: ClosedRange<Double>) -> Double {
             min(range.upperBound, max(range.lowerBound, (-deviation * scale).rounded()))
         }
-        let sub = Int(setting(average([0, 1]), scale: 0.7, range: -6...6))
+        // Phone microphones hear very little at 31 Hz, so the subwoofer is judged on 63 Hz, mostly,
+        // and corrected more gently.
+        let subDeviation = response[1] * 0.75 + response[0] * 0.25
+        let sub = Int(setting(subDeviation, scale: 0.6, range: -6...6))
         let bass = setting(average([2, 3]), scale: 0.7, range: -6...6)
         let mid = setting(average([4, 5, 6]), scale: 0.7, range: -6...6)
         let treble = setting(average([7, 8]), scale: 0.5, range: -6...4)
@@ -223,10 +243,15 @@ final class RoomTuner {
     enum Phase: Equatable {
         case ready
         case listeningToRoom
-        case playing(progress: Double)
+        case playing(progress: Double, spot: Int)
+        case moving(spot: Int, secondsLeft: Int, progress: Double)
+        case raisingVolume
         case done(RoomTuning.Result)
         case failed(String)
     }
+
+    /// Spots measured around the seat.
+    static let spots = 3
 
     private(set) var phase: Phase = .ready
     private var before: SoundbarState?
@@ -234,7 +259,7 @@ final class RoomTuner {
 
     var isRunning: Bool {
         switch phase {
-        case .listeningToRoom, .playing: true
+        case .listeningToRoom, .playing, .moving, .raisingVolume: true
         default: false
         }
     }
@@ -249,6 +274,15 @@ final class RoomTuner {
         task = nil
         restore()
         phase = .ready
+    }
+
+    // Timings, in seconds. Wireless speakers lag a second or two, so the first spot waits longest.
+    private let firstSettle = 5.0
+    private let settle = 1.0
+    private let record = 6.0
+    private let move = 5
+    private var totalTime: Double {
+        firstSettle + record + Double(Self.spots - 1) * (Double(move) + settle + record)
     }
 
     private func run() async {
@@ -271,26 +305,44 @@ final class RoomTuner {
             try listener.start()
             phase = .listeningToRoom
             try await Task.sleep(for: .seconds(2))
-            let ambient = listener.take()
+            let rate = listener.sampleRate
+            let ambient = RoomTuning.bandLevels(listener.take(), sampleRate: rate)
 
             listener.playNoise()
-            // Wireless speakers lag a second or two behind; let the sound settle before measuring.
-            let total = 12.0
             var elapsed = 0.0
-            var recorded: [Float] = []
-            while elapsed < total {
-                try await Task.sleep(for: .milliseconds(250))
-                elapsed += 0.25
-                phase = .playing(progress: elapsed / total)
-                let chunk = listener.take()
-                if elapsed > 5 { recorded.append(contentsOf: chunk) }
+            var measured: [[Double]] = []
+            var raised = false
+            var spot = 0
+            while spot < Self.spots {
+                if spot > 0 {
+                    // Time to move the phone: what the microphone hears meanwhile is thrown away.
+                    for left in stride(from: move, to: 0, by: -1) {
+                        phase = .moving(spot: spot + 1, secondsLeft: left, progress: elapsed / totalTime)
+                        try await Task.sleep(for: .seconds(1))
+                        elapsed += 1
+                    }
+                }
+                _ = try await wait(spot == 0 ? firstSettle : settle, spot: spot, elapsed: &elapsed, listener: listener)
+                let samples = try await wait(record, spot: spot, elapsed: &elapsed, listener: listener)
+                let levels = RoomTuning.bandLevels(samples, sampleRate: rate)
+
+                // Too quiet on the first spot: turn the soundbar up a little, once, and measure again.
+                if spot == 0, RoomTuning.margin(noise: levels, ambient: ambient) < RoomTuning.minimumMargin {
+                    guard !raised, model.state.volume < 50 else { throw RoomTuning.TuneError.tooQuiet }
+                    raised = true
+                    phase = .raisingVolume
+                    model.set(.volume(min(50, model.state.volume + 10)))
+                    try await Task.sleep(for: .seconds(2))
+                    elapsed = 0
+                    continue
+                }
+                measured.append(levels)
+                spot += 1
             }
             listener.stop()
             RoomListener.endSession()
 
-            let rate = listener.sampleRate
-            let result = try RoomTuning.corrections(noise: RoomTuning.bandLevels(recorded, sampleRate: rate),
-                                                   ambient: RoomTuning.bandLevels(ambient, sampleRate: rate))
+            let result = try RoomTuning.corrections(noise: RoomTuning.average(measured), ambient: ambient)
             apply(result)
             phase = .done(result)
         } catch is CancellationError {
@@ -304,12 +356,29 @@ final class RoomTuner {
         }
     }
 
-    /// Puts back the user's sound mode and input, with the new equaliser and subwoofer level.
+    /// Waits while the test sound plays, updating the progress, and returns what was heard.
+    private func wait(_ seconds: Double, spot: Int, elapsed: inout Double, listener: RoomListener) async throws -> [Float] {
+        _ = listener.take()
+        var samples: [Float] = []
+        var waited = 0.0
+        while waited < seconds {
+            try await Task.sleep(for: .milliseconds(250))
+            waited += 0.25
+            elapsed += 0.25
+            phase = .playing(progress: min(1, elapsed / totalTime), spot: spot + 1)
+            let chunk = listener.take()
+            samples.append(contentsOf: chunk)
+        }
+        return samples
+    }
+
+    /// Puts back the user's sound mode, input and volume, with the new equaliser and subwoofer level.
     private func apply(_ result: RoomTuning.Result) {
         let model = SoundbarModel.shared
         if let before {
             if let mode = before.soundMode { model.set(.mode(mode)) }
             if let input = before.soundInput, input.isSelectable { model.set(.input(input)) }
+            if model.state.volume != before.volume { model.set(.volume(before.volume)) }
         }
         model.set(.bass(result.bass))
         model.set(.mid(result.mid))
@@ -329,6 +398,7 @@ final class RoomTuner {
         let model = SoundbarModel.shared
         if let mode = before.soundMode { model.set(.mode(mode)) }
         if let input = before.soundInput, input.isSelectable { model.set(.input(input)) }
+        if model.state.volume != before.volume { model.set(.volume(before.volume)) }
         model.set(.bass(before.bass))
         model.set(.mid(before.mid))
         model.set(.treble(before.treble))

@@ -51,6 +51,14 @@ final class SoundbarModel {
     /// Recent HTTP round-trip time, used to adapt slider drag throttling to the LAN/Wi-Fi speed.
     private var lastRTT: TimeInterval = 0.05
     private var isActive = false
+    /// Changes queued or on their way, per setting. A reading never overwrites a setting that's
+    /// still being sent, so the screen can't flick back to the old value while the soundbar catches up.
+    private var pending: [String: Int] = [:]
+    /// Goes up whenever the app leaves the screen. Anything still queued from before is dropped,
+    /// so old taps can never be replayed onto the soundbar later.
+    private var sendEpoch = 0
+    /// A queued change this old is out of date by the time its turn comes, so it is dropped.
+    private static let staleAfter: TimeInterval = 8
     private var lastNetworkStatus: NetworkMonitor.Status?
 
     private init() {
@@ -101,6 +109,7 @@ final class SoundbarModel {
         isActive = false
         pollTask?.cancel()
         pollTask = nil
+        dropQueuedSends()
         saveState()
     }
 
@@ -142,7 +151,8 @@ final class SoundbarModel {
         guard soundbar != nil, !Demo.isDemo, canReachNetwork else { return }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshNow(everything: false)
+                // While a tap is still going out, leave the soundbar free for it.
+                if self?.isSending != true { await self?.refreshNow(everything: false) }
                 let delay: Double
                 switch (self?.connection, self?.state.power) {
                 case (.unreachable?, _): delay = 6
@@ -185,7 +195,7 @@ final class SoundbarModel {
     private func merge(_ fresh: SoundbarState) {
         var merged = fresh
         let now = Date()
-        func held(_ field: String) -> Bool { (heldUntil[field] ?? .distantPast) > now }
+        func held(_ field: String) -> Bool { (pending[field] ?? 0) > 0 || (heldUntil[field] ?? .distantPast) > now }
         if held("power") { merged.power = state.power }
         if held("volume") { merged.volume = state.volume }
         if held("muted") { merged.muted = state.muted }
@@ -281,9 +291,13 @@ final class SoundbarModel {
         let generation = (sendGeneration["power"] ?? 0) + 1
         sendGeneration["power"] = generation
         let previous = sendChain
+        let epoch = sendEpoch
+        let queued = Date()
+        began("power")
         let wakeTask = Task<Bool, Never> { [weak self] in
             await previous?.value
-            guard self?.sendGeneration["power"] == generation else { return false }
+            defer { self?.finished("power") }
+            guard self?.sendGeneration["power"] == generation, self?.isCurrent(epoch, queued) == true else { return false }
             do {
                 try await link.wake()
                 guard let self, self.sendGeneration["power"] == generation else { return false }
@@ -307,8 +321,12 @@ final class SoundbarModel {
         sendGeneration[field] = generation
         // Changes go out one after another so the soundbar always ends on the latest one.
         let previous = sendChain
+        let epoch = sendEpoch
+        let queued = Date()
+        began(field)
         sendChain = Task { [weak self] in
             await previous?.value
+            defer { self?.finished(field) }
             if let wake, await !wake.value {
                 guard let self, self.sendGeneration[field] == generation else { return }
                 self.heldUntil[field] = nil
@@ -316,6 +334,12 @@ final class SoundbarModel {
             }
             // A newer value for the same setting is already queued behind this one: skip this step.
             guard self?.sendGeneration[field] == generation else { return }
+            // The app has left the screen since, or the soundbar took so long that this tap is out
+            // of date: drop it rather than change the soundbar out of the blue.
+            guard self?.isCurrent(epoch, queued) == true else {
+                self?.heldUntil[field] = nil
+                return
+            }
             do {
                 let started = ContinuousClock.now
                 try await link.apply(change)
@@ -339,6 +363,27 @@ final class SoundbarModel {
                 self.heldUntil[field] = nil
             }
         }
+    }
+
+    private var isSending: Bool { pending.values.contains { $0 > 0 } }
+
+    private func began(_ field: String) { pending[field, default: 0] += 1 }
+
+    private func finished(_ field: String) {
+        let left = (pending[field] ?? 1) - 1
+        pending[field] = left > 0 ? left : nil
+    }
+
+    private func isCurrent(_ epoch: Int, _ queued: Date) -> Bool {
+        epoch == sendEpoch && Date().timeIntervalSince(queued) < Self.staleAfter
+    }
+
+    /// Forgets every change that hasn't gone out yet (one already on its way still finishes).
+    private func dropQueuedSends() {
+        sendEpoch += 1
+        for task in sendTasks.values { task.cancel() }
+        sendTasks.removeAll()
+        volumeSave?.cancel()
     }
 
     func togglePower() { set(.power(!state.power)) }

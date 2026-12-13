@@ -84,6 +84,12 @@ enum SelfTest {
         } else {
             check("boomy room analysed", false)
         }
+        // Averaging three spots: one spot with a 12 dB boom at 125 Hz is softened, not copied.
+        let spotA = [70.0, 70, 82, 70, 70, 70, 70, 70, 70]
+        let spotB = [70.0, 70, 70, 70, 70, 70, 70, 70, 70]
+        let averaged = RoomTuning.average([spotA, spotB, spotB])
+        check("averaging spots softens one spot's boom (125 Hz \(String(format: "%.1f", averaged[2])) dB)",
+              averaged[2] > 72 && averaged[2] < 79 && abs(averaged[4] - 70) < 0.01)
         do {
             _ = try RoomTuning.corrections(noise: boomy, ambient: boomy.map { $0 - 4 })
             check("too-quiet test refused", false)
