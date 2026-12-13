@@ -128,7 +128,7 @@ final class SoundbarModel {
         if isSending { holdAwake() }
         // Mid room test the screen shows the test settings; the room test saves once it has put
         // the soundbar back.
-        if !isTuning { saveState() }
+        saveState()
     }
 
     /// Set by the room test while it has the soundbar in its test settings.
@@ -251,7 +251,8 @@ final class SoundbarModel {
     }
 
     private func saveState(controlsToo: Bool = true) {
-        guard !Demo.isDemo else { return }
+        // Mid room test the soundbar is in test settings; the widgets keep the real ones.
+        guard !Demo.isDemo, !isTuning else { return }
         let current = state
         Store.update { $0.state = current }
         WidgetCenter.shared.reloadAllTimelines()
@@ -343,6 +344,7 @@ final class SoundbarModel {
                 guard let self, self.sendGeneration["power"] == generation else { return false }
                 self.problem = "Couldn't reach the soundbar."
                 self.heldUntil["power"] = nil
+                self.lastTap["power"] = nil
                 return false
             }
         }
@@ -381,6 +383,10 @@ final class SoundbarModel {
             guard wanted else {
                 self?.heldUntil[field] = nil
                 self?.lastTap[field] = nil
+                // Still on screen: say so rather than skip it silently.
+                if let self, self.isActive, epoch == self.sendEpoch {
+                    self.problem = "The soundbar was slow to answer, so a change was skipped."
+                }
                 return
             }
             do {
