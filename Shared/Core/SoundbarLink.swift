@@ -109,11 +109,14 @@ struct SoundbarLink: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["path": path, "roles": role, "value": value])
         let response: URLResponse
+        let started = Date()
         do {
             (_, response) = try await session.data(for: request)
-        } catch let error as URLError where error.code == .networkConnectionLost {
+        } catch let error as URLError where error.code == .networkConnectionLost
+                    && !Task.isCancelled && Date().timeIntervalSince(started) < 2 {
             // Embedded LAN servers drop idle HTTP/1.1 keep-alive connections; every setData payload
-            // sets an absolute value, so retrying once on a fresh connection is safe.
+            // sets an absolute value, so retrying once on a fresh connection is safe. Only straight
+            // away, though: a connection lost while the phone was asleep mustn't fire an old change.
             do {
                 (_, response) = try await session.data(for: request)
             } catch {

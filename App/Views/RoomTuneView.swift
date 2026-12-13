@@ -9,8 +9,10 @@ struct RoomTuneView: View {
     @State private var wireless = RoomTuning.outputIsWireless
     @State private var outputName = RoomTuning.outputName
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     private let routeChanged = NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+    private let interrupted = NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
 
     var body: some View {
         NavigationStack {
@@ -18,6 +20,8 @@ struct RoomTuneView: View {
                 VStack(spacing: 24) {
                     switch tuner.phase {
                     case .ready: intro
+                    case .starting:
+                        running(progress: 0, text: "Getting ready…", detail: "Keep still and quiet.")
                     case .listeningToRoom:
                         running(progress: 0, text: "Listening to the room…", detail: "Keep still and quiet.")
                     case .playing(let progress, let spot):
@@ -47,6 +51,18 @@ struct RoomTuneView: View {
                     }
                 }
             }
+            // Leaving the app, a phone call, or closing this page stops the test and puts the
+            // soundbar back exactly as it was.
+            .onChange(of: scenePhase) { _, phase in
+                // Only on really leaving: the microphone question also makes the app briefly inactive.
+                if phase == .background, tuner.isRunning { tuner.cancel() }
+            }
+            .onReceive(interrupted) { note in
+                let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                guard raw == AVAudioSession.InterruptionType.began.rawValue else { return }
+                DispatchQueue.main.async { if tuner.isRunning { tuner.cancel() } }
+            }
+            .onDisappear { if tuner.isRunning { tuner.cancel() } }
             .onReceive(routeChanged) { _ in
                 DispatchQueue.main.async {
                     wireless = RoomTuning.outputIsWireless

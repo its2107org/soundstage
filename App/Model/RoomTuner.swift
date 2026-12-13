@@ -51,6 +51,7 @@ enum RoomTuning {
         var imag = [Float](repeating: 0, count: n / 2)
 
         var start = 0
+        var frames = 0
         while start + n <= samples.count {
             samples.withUnsafeBufferPointer { source in
                 vDSP_vmul(source.baseAddress! + start, 1, window, 1, &windowed, 1, vDSP_Length(n))
@@ -70,6 +71,7 @@ enum RoomTuning {
                 }
             }
             start += n / 2
+            frames += 1
         }
 
         let binWidth = sampleRate / Double(n)
@@ -81,7 +83,8 @@ enum RoomTuning {
                 let f = Double(k) * binWidth
                 if f >= low && f < high { total += power[k] }
             }
-            return 10 * log10(max(total, 1e-20))
+            // Averaged per frame, so recordings of different lengths compare fairly.
+            return 10 * log10(max(total / Double(max(frames, 1)), 1e-20))
         }
     }
 
@@ -242,6 +245,7 @@ final class RoomListener: @unchecked Sendable {
 final class RoomTuner {
     enum Phase: Equatable {
         case ready
+        case starting
         case listeningToRoom
         case playing(progress: Double, spot: Int)
         case moving(spot: Int, secondsLeft: Int, progress: Double)
@@ -256,16 +260,19 @@ final class RoomTuner {
     private(set) var phase: Phase = .ready
     private var before: SoundbarState?
     private var task: Task<Void, Never>?
+    /// Set once the test has turned the soundbar up, so the volume always goes back.
+    private var raisedVolume = false
 
     var isRunning: Bool {
         switch phase {
-        case .listeningToRoom, .playing, .moving, .raisingVolume: true
+        case .starting, .listeningToRoom, .playing, .moving, .raisingVolume: true
         default: false
         }
     }
 
     func start() {
         task?.cancel()
+        phase = .starting
         task = Task { await run() }
     }
 
@@ -291,7 +298,10 @@ final class RoomTuner {
             phase = .failed(RoomTuning.TuneError.noMicrophone.localizedDescription)
             return
         }
+        // Closed or stopped while the microphone question was showing.
+        guard !Task.isCancelled else { return }
         before = model.state
+        raisedVolume = false
         let listener = RoomListener()
         do {
             try RoomListener.prepareSession()
@@ -330,6 +340,7 @@ final class RoomTuner {
                 if spot == 0, RoomTuning.margin(noise: levels, ambient: ambient) < RoomTuning.minimumMargin {
                     guard !raised, model.state.volume < 50 else { throw RoomTuning.TuneError.tooQuiet }
                     raised = true
+                    raisedVolume = true
                     phase = .raisingVolume
                     model.set(.volume(min(50, model.state.volume + 10)))
                     try await Task.sleep(for: .seconds(2))
@@ -376,14 +387,15 @@ final class RoomTuner {
     private func apply(_ result: RoomTuning.Result) {
         let model = SoundbarModel.shared
         if let before {
-            if let mode = before.soundMode { model.set(.mode(mode)) }
-            if let input = before.soundInput, input.isSelectable { model.set(.input(input)) }
-            if model.state.volume != before.volume { model.set(.volume(before.volume)) }
+            if let mode = before.soundMode { model.set(.mode(mode), keepAfterLeaving: true) }
+            if let input = before.soundInput, input.isSelectable { model.set(.input(input), keepAfterLeaving: true) }
+            if raisedVolume { model.set(.volume(before.volume), keepAfterLeaving: true) }
         }
-        model.set(.bass(result.bass))
-        model.set(.mid(result.mid))
-        model.set(.treble(result.treble))
-        if model.state.levels["sub"] != nil { model.set(.level("sub", result.sub)) }
+        raisedVolume = false
+        model.set(.bass(result.bass), keepAfterLeaving: true)
+        model.set(.mid(result.mid), keepAfterLeaving: true)
+        model.set(.treble(result.treble), keepAfterLeaving: true)
+        if model.state.levels["sub"] != nil { model.set(.level("sub", result.sub), keepAfterLeaving: true) }
     }
 
     /// Keeps the new settings.
@@ -396,13 +408,14 @@ final class RoomTuner {
     func restore() {
         guard let before else { return }
         let model = SoundbarModel.shared
-        if let mode = before.soundMode { model.set(.mode(mode)) }
-        if let input = before.soundInput, input.isSelectable { model.set(.input(input)) }
-        if model.state.volume != before.volume { model.set(.volume(before.volume)) }
-        model.set(.bass(before.bass))
-        model.set(.mid(before.mid))
-        model.set(.treble(before.treble))
-        if let sub = before.levels["sub"] { model.set(.level("sub", sub)) }
+        if let mode = before.soundMode { model.set(.mode(mode), keepAfterLeaving: true) }
+        if let input = before.soundInput, input.isSelectable { model.set(.input(input), keepAfterLeaving: true) }
+        if raisedVolume || model.state.volume != before.volume { model.set(.volume(before.volume), keepAfterLeaving: true) }
+        model.set(.bass(before.bass), keepAfterLeaving: true)
+        model.set(.mid(before.mid), keepAfterLeaving: true)
+        model.set(.treble(before.treble), keepAfterLeaving: true)
+        if let sub = before.levels["sub"] { model.set(.level("sub", sub), keepAfterLeaving: true) }
+        raisedVolume = false
         self.before = nil
     }
 }

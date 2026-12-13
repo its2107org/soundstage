@@ -75,6 +75,14 @@ enum SelfTest {
         } else {
             check("made pink noise", false)
         }
+        // A short and a long recording of the same sound must measure the same.
+        if let long = RoomTuning.pinkNoise(seconds: 6, sampleRate: 48_000), let data = long.floatChannelData {
+            let all = Array(UnsafeBufferPointer(start: data[0], count: Int(long.frameLength)))
+            let short = RoomTuning.bandLevels(Array(all.prefix(96_000)), sampleRate: 48_000)
+            let full = RoomTuning.bandLevels(all, sampleRate: 48_000)
+            let gap = zip(short, full).map { abs($0 - $1) }.max() ?? 99
+            check("2 s and 6 s recordings measure alike (gap \(String(format: "%.1f", gap)) dB)", gap < 1.5)
+        }
         let sine = (0..<96_000).map { Float(sin(2 * Double.pi * 1000 * Double($0) / 48_000)) }
         let sineLevels = RoomTuning.bandLevels(sine, sampleRate: 48_000)
         check("a 1 kHz tone lands in the 1 kHz band", sineLevels.firstIndex(of: sineLevels.max()!) == 5)

@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 import WidgetKit
 
 /// The app's live view of the soundbar. Keeps itself up to date while the app is open and sends
@@ -57,8 +58,14 @@ final class SoundbarModel {
     /// Goes up whenever the app leaves the screen. Anything still queued from before is dropped,
     /// so old taps can never be replayed onto the soundbar later.
     private var sendEpoch = 0
-    /// A queued change this old is out of date by the time its turn comes, so it is dropped.
+    /// A queued change is dropped if it has waited this long without the soundbar taking anything.
     private static let staleAfter: TimeInterval = 8
+    /// When the soundbar last took a change.
+    private var lastProgress = Date.distantPast
+    /// When each setting was last changed here, so a reading that set off before it can't undo it.
+    private var lastTap: [String: Date] = [:]
+    /// Keeps the app awake for a few seconds after leaving, so changes already on their way finish.
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var lastNetworkStatus: NetworkMonitor.Status?
 
     private init() {
@@ -110,6 +117,7 @@ final class SoundbarModel {
         pollTask?.cancel()
         pollTask = nil
         dropQueuedSends()
+        if isSending { holdAwake() }
         saveState()
     }
 
@@ -173,6 +181,7 @@ final class SoundbarModel {
         // The equaliser and speaker levels every fourth reading (about every 10 seconds), and
         // straight after opening the app or the soundbar switching on.
         let full = everything || needsFullRead || polls % 4 == 0
+        let started = Date()
         do {
             let fresh = try await link.readState(previous: state, everything: full)
             if fresh.power {
@@ -181,7 +190,7 @@ final class SoundbarModel {
             } else {
                 needsFullRead = true
             }
-            merge(fresh)
+            merge(fresh, readStarted: started)
             failures = 0
             connection = .connected
         } catch {
@@ -192,10 +201,13 @@ final class SoundbarModel {
     }
 
     /// Takes a fresh reading, keeping anything changed in the last moment as the user set it.
-    private func merge(_ fresh: SoundbarState) {
+    private func merge(_ fresh: SoundbarState, readStarted: Date = .distantPast) {
         var merged = fresh
         let now = Date()
-        func held(_ field: String) -> Bool { (pending[field] ?? 0) > 0 || (heldUntil[field] ?? .distantPast) > now }
+        func held(_ field: String) -> Bool {
+            (pending[field] ?? 0) > 0 || (heldUntil[field] ?? .distantPast) > now
+                || (lastTap[field] ?? .distantPast) > readStarted
+        }
         if held("power") { merged.power = state.power }
         if held("volume") { merged.volume = state.volume }
         if held("muted") { merged.muted = state.muted }
@@ -242,7 +254,9 @@ final class SoundbarModel {
 
     /// Shows the change at once, then sends it. `smooth` throttles active slider drags to the
     /// recent RTT; `isFinal` cancels any pending delay and dispatches immediately on finger lift.
-    func set(_ change: SoundbarChange, smooth: Bool = false, isFinal: Bool = false) {
+    /// `keepAfterLeaving` is for putting the soundbar back as it was (after a room test): those
+    /// changes still go out even if the app leaves the screen straight away.
+    func set(_ change: SoundbarChange, smooth: Bool = false, isFinal: Bool = false, keepAfterLeaving: Bool = false) {
         if !Demo.isDemo && !canReachNetwork {
             problem = SoundbarControl.ControlError.notOnWiFi.errorDescription
             return
@@ -265,6 +279,7 @@ final class SoundbarModel {
         sendTasks[field] = nil
         if isFinal && smooth && !hadPending && !changed { return }
         state.updated = .now
+        lastTap[field] = Date()
         if case .power(true) = change { needsFullRead = true }
         heldUntil[field] = Date().addingTimeInterval(needsWake ? 6 : (smooth ? 3 : 2.5))
         guard let link, !Demo.isDemo else { return }
@@ -279,11 +294,11 @@ final class SoundbarModel {
                 if Task.isCancelled { return }
                 self?.sendTasks[field] = nil
                 self?.lastSent[field] = Date()
-                self?.send(change, via: link, afterWake: wake)
+                self?.send(change, via: link, afterWake: wake, keepAfterLeaving: keepAfterLeaving)
             }
         } else {
             lastSent[field] = Date()
-            send(change, via: link, afterWake: wake)
+            send(change, via: link, afterWake: wake, keepAfterLeaving: keepAfterLeaving)
         }
     }
 
@@ -300,6 +315,7 @@ final class SoundbarModel {
             guard self?.sendGeneration["power"] == generation, self?.isCurrent(epoch, queued) == true else { return false }
             do {
                 try await link.wake()
+                self?.lastProgress = Date()
                 guard let self, self.sendGeneration["power"] == generation else { return false }
                 self.heldUntil["power"] = Date().addingTimeInterval(2)
                 self.saveState()
@@ -315,7 +331,8 @@ final class SoundbarModel {
         return wakeTask
     }
 
-    private func send(_ change: SoundbarChange, via link: SoundbarLink, afterWake wake: Task<Bool, Never>? = nil) {
+    private func send(_ change: SoundbarChange, via link: SoundbarLink, afterWake wake: Task<Bool, Never>? = nil,
+                      keepAfterLeaving: Bool = false) {
         let field = change.field
         let generation = (sendGeneration[field] ?? 0) + 1
         sendGeneration[field] = generation
@@ -336,7 +353,7 @@ final class SoundbarModel {
             guard self?.sendGeneration[field] == generation else { return }
             // The app has left the screen since, or the soundbar took so long that this tap is out
             // of date: drop it rather than change the soundbar out of the blue.
-            guard self?.isCurrent(epoch, queued) == true else {
+            guard keepAfterLeaving || self?.isCurrent(epoch, queued) == true else {
                 self?.heldUntil[field] = nil
                 return
             }
@@ -347,6 +364,7 @@ final class SoundbarModel {
                 let rtt = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
                 guard let self else { return }
                 self.lastRTT = rtt
+                self.lastProgress = Date()
                 // A newer value is waiting behind this one: leave the hold and saving to it.
                 guard self.sendGeneration[field] == generation, self.sendTasks[field] == nil else { return }
                 self.heldUntil[field] = Date().addingTimeInterval(1.5)
@@ -372,10 +390,26 @@ final class SoundbarModel {
     private func finished(_ field: String) {
         let left = (pending[field] ?? 1) - 1
         pending[field] = left > 0 ? left : nil
+        if !isSending { releaseAwake() }
     }
 
+    /// Still wanted: queued since the app was last on screen, and the soundbar has been taking
+    /// changes (a queue stuck behind an unresponsive soundbar goes out of date).
     private func isCurrent(_ epoch: Int, _ queued: Date) -> Bool {
-        epoch == sendEpoch && Date().timeIntervalSince(queued) < Self.staleAfter
+        epoch == sendEpoch && Date().timeIntervalSince(max(queued, lastProgress)) < Self.staleAfter
+    }
+
+    private func holdAwake() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Soundbar changes") { [weak self] in
+            MainActor.assumeIsolated { self?.releaseAwake() }
+        }
+    }
+
+    private func releaseAwake() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     /// Forgets every change that hasn't gone out yet (one already on its way still finishes).
@@ -413,6 +447,7 @@ final class SoundbarModel {
         for change in preset.changes { change.apply(to: &state) }
         state.updated = .now
         for change in preset.changes {
+            lastTap[change.field] = Date()
             heldUntil[change.field] = Date().addingTimeInterval(hold)
             // A slider step still waiting to go out mustn't land after the preset.
             sendTasks[change.field]?.cancel()
