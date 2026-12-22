@@ -42,6 +42,9 @@ final class SoundbarModel {
     private var lastSent: [String: Date] = [:]
     private var sendChain: Task<Void, Never>?
     private var failures = 0
+    /// When the soundbar was last looked for at a new address.
+    private var lastRelocate = Date.distantPast
+    private var isRelocating = false
     private var polls = 0
     /// Set when the next reading should include everything (opening, switching on, a new soundbar).
     private var needsFullRead = true
@@ -216,6 +219,38 @@ final class SoundbarModel {
             failures += 1
             // One missed answer is normal on Wi-Fi; only say it's unreachable after a few.
             if failures >= 2 || connection == .connecting { connection = .unreachable }
+            if failures >= 3 { relocateSoon() }
+        }
+    }
+
+    /// The router may have given the soundbar a new address: looks for the same one (by serial number)
+    /// and carries on with it. At most every five minutes while it isn't answering.
+    private func relocateSoon() {
+        guard let old = soundbar, let serial = old.serial, !(link?.isLoopback ?? false), isActive, isOnWiFi, !isSearching,
+              !isRelocating, Date().timeIntervalSince(lastRelocate) > 300 else { return }
+        lastRelocate = Date()
+        isRelocating = true
+        Task { [weak self] in
+            let results = await Discovery.find()
+            guard let self else { return }
+            self.isRelocating = false
+            // Only if nothing changed meanwhile (it answered again, or another one was chosen).
+            guard self.soundbar == old, self.connection == .unreachable,
+                  let match = results.first(where: { $0.serial == serial }), match.host != old.host else { return }
+            await self.choose(match)
+        }
+    }
+
+    /// "Find it again": the same soundbar, wherever it is now. Never another one, unless this one's serial
+    /// number was never known.
+    func findAgain() async {
+        await search()
+        if let serial = soundbar?.serial {
+            if let match = found.first(where: { $0.serial == serial }) { await choose(match); return }
+            problem = found.isEmpty ? "Couldn't find your soundbar. Check it's plugged in and on this Wi-Fi."
+                : "Found a different soundbar, not yours. To switch to it, choose it in Settings."
+        } else if let first = found.first {
+            await choose(first)
         }
     }
 

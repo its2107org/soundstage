@@ -447,10 +447,7 @@ private struct UnreachableCard: View {
                         Button {
                             Task {
                                 retrying = true
-                                await model.search()
-                                if let first = model.found.first(where: { $0.serial == model.soundbar?.serial }) ?? model.found.first {
-                                    await model.choose(first)
-                                }
+                                await model.findAgain()
                                 retrying = false
                             }
                         } label: {

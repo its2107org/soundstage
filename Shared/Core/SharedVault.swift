@@ -27,11 +27,15 @@ enum SharedVault {
     @discardableResult
     static func write(_ data: Data, service: String, account: String) -> Bool {
         for useGroup in [true, false] {
-            var query = baseQuery(service: service, account: account, useGroup: useGroup)
-            SecItemDelete(query as CFDictionary)
-            query[kSecValueData as String] = data
-            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            let status = SecItemAdd(query as CFDictionary, nil)
+            // Replace in place, so a failed write leaves the earlier copy rather than nothing.
+            let query = baseQuery(service: service, account: account, useGroup: useGroup)
+            var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            if status == errSecItemNotFound {
+                var add = query
+                add[kSecValueData as String] = data
+                add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+                status = SecItemAdd(add as CFDictionary, nil)
+            }
             if status == errSecSuccess { return true }
             if status != errSecMissingEntitlement { return false }
         }
@@ -39,6 +43,14 @@ enum SharedVault {
     }
 
     static func read(service: String, account: String) -> Data? {
+        try? readChecked(service: service, account: account)
+    }
+
+    /// The iPhone couldn't say what's saved (it hasn't been unlocked since restarting, for example).
+    struct Unreadable: Error {}
+
+    /// What's saved, nil if nothing is, or an error if it can't be read right now.
+    static func readChecked(service: String, account: String) throws -> Data? {
         for useGroup in [true, false] {
             var query = baseQuery(service: service, account: account, useGroup: useGroup)
             query[kSecReturnData as String] = true
@@ -46,7 +58,8 @@ enum SharedVault {
             var result: AnyObject?
             let status = SecItemCopyMatching(query as CFDictionary, &result)
             if status == errSecSuccess { return result as? Data }
-            if status != errSecMissingEntitlement { return nil }
+            if status == errSecItemNotFound { return nil }
+            if status != errSecMissingEntitlement { throw Unreadable() }
         }
         return nil
     }

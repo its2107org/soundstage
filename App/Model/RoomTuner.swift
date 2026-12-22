@@ -23,10 +23,12 @@ enum RoomTuning {
     enum TuneError: Error, LocalizedError, Equatable {
         case tooQuiet
         case noMicrophone
+        case speakerChanged
 
         var errorDescription: String? {
             switch self {
             case .tooQuiet: "The test sound was too quiet to measure. Turn the volume up a little and try again."
+            case .speakerChanged: "The sound stopped going to the soundbar partway through, so nothing was changed. Reconnect it and try again."
             case .noMicrophone: "Soundstage needs the microphone to hear the test sound. You can turn it on in Settings › Soundstage."
             }
         }
@@ -260,6 +262,8 @@ final class RoomTuner {
     private(set) var phase: Phase = .ready
     private var before: SoundbarState?
     private var task: Task<Void, Never>?
+    /// Where the sound was going when the test sound started (nil if not to a wireless speaker).
+    private var speaker: String?
     /// Set once the test has turned the soundbar up, so the volume always goes back.
     private var raisedVolume = false
 
@@ -319,6 +323,7 @@ final class RoomTuner {
             let rate = listener.sampleRate
             let ambient = RoomTuning.bandLevels(listener.take(), sampleRate: rate)
 
+            speaker = RoomTuning.outputName
             listener.playNoise()
             var elapsed = 0.0
             var measured: [[Double]] = []
@@ -330,6 +335,7 @@ final class RoomTuner {
                     for left in stride(from: move, to: 0, by: -1) {
                         phase = .moving(spot: spot + 1, secondsLeft: left, progress: elapsed / totalTime)
                         try await Task.sleep(for: .seconds(1))
+                        try checkSpeaker()
                         elapsed += 1
                     }
                 }
@@ -368,6 +374,11 @@ final class RoomTuner {
         }
     }
 
+    /// Stops the test if the sound no longer goes where it started (AirPlay or Bluetooth dropped out).
+    private func checkSpeaker() throws {
+        if let speaker, RoomTuning.outputName != speaker { throw RoomTuning.TuneError.speakerChanged }
+    }
+
     /// Waits while the test sound plays, updating the progress, and returns what was heard.
     private func wait(_ seconds: Double, spot: Int, elapsed: inout Double, listener: RoomListener) async throws -> [Float] {
         _ = listener.take()
@@ -375,6 +386,7 @@ final class RoomTuner {
         var waited = 0.0
         while waited < seconds {
             try await Task.sleep(for: .milliseconds(250))
+            try checkSpeaker()
             waited += 0.25
             elapsed += 0.25
             phase = .playing(progress: min(1, elapsed / totalTime), spot: spot + 1)

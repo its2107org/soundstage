@@ -22,10 +22,15 @@ enum Store {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("setup.json")
     }
 
-    static func load() -> SavedSetup {
+    static func load() -> SavedSetup { loadChecked() ?? SavedSetup() }
+
+    /// The saved set-up (the defaults if nothing is saved yet), or nil if it can't be read right now.
+    private static func loadChecked() -> SavedSetup? {
         if let demo { return demo }
         let decoder = JSONDecoder()
-        if let data = SharedVault.read(service: service, account: account),
+        let saved: Data?
+        do { saved = try SharedVault.readChecked(service: service, account: account) } catch { return nil }
+        if let data = saved,
            let setup = try? decoder.decode(SavedSetup.self, from: data) {
             return setup
         }
@@ -45,7 +50,8 @@ enum Store {
     }
 
     static func update(_ change: (inout SavedSetup) -> Void) {
-        var setup = load()
+        // Never save over a set-up that couldn't be read: the presets and chosen soundbar would be lost.
+        guard var setup = loadChecked() else { return }
         change(&setup)
         save(setup)
     }
