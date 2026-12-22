@@ -45,6 +45,8 @@ final class SoundbarModel {
     /// When the soundbar was last looked for at a new address.
     private var lastRelocate = Date.distantPast
     private var isRelocating = false
+    /// Looks made since it last answered: a few, then it waits for "Find it again".
+    private var relocations = 0
     private var polls = 0
     /// Set when the next reading should include everything (opening, switching on, a new soundbar).
     private var needsFullRead = true
@@ -168,6 +170,8 @@ final class SoundbarModel {
         let ipChanged = status.localIP != nil && status.localIP != previous.localIP
         if becameWiFi || ipChanged {
             failures = 0
+            relocations = 0
+            lastRelocate = .distantPast
             needsFullRead = true
             if isActive && soundbar != nil {
                 if connection == .unreachable { connection = .connecting }
@@ -214,6 +218,7 @@ final class SoundbarModel {
             }
             merge(fresh, readStarted: started)
             failures = 0
+            relocations = 0
             connection = .connected
         } catch {
             failures += 1
@@ -224,18 +229,20 @@ final class SoundbarModel {
     }
 
     /// The router may have given the soundbar a new address: looks for the same one (by serial number)
-    /// and carries on with it. At most every five minutes while it isn't answering.
+    /// and carries on with it. At most every five minutes, and three times until it answers again.
     private func relocateSoon() {
         guard let old = soundbar, let serial = old.serial, !(link?.isLoopback ?? false), isActive, isOnWiFi, !isSearching,
-              !isRelocating, Date().timeIntervalSince(lastRelocate) > 300 else { return }
+              !isRelocating, relocations < 3, Date().timeIntervalSince(lastRelocate) > 300 else { return }
         lastRelocate = Date()
+        relocations += 1
         isRelocating = true
         Task { [weak self] in
             let results = await Discovery.find()
             guard let self else { return }
             self.isRelocating = false
-            // Only if nothing changed meanwhile (it answered again, or another one was chosen).
-            guard self.soundbar == old, self.connection == .unreachable,
+            // Only if nothing changed meanwhile (it answered again, another one was chosen, or the app
+            // went to the background or off Wi-Fi).
+            guard self.soundbar == old, self.connection == .unreachable, self.isActive, self.isOnWiFi, !self.isSearching,
                   let match = results.first(where: { $0.serial == serial }), match.host != old.host else { return }
             await self.choose(match)
         }
@@ -244,8 +251,11 @@ final class SoundbarModel {
     /// "Find it again": the same soundbar, wherever it is now. Never another one, unless this one's serial
     /// number was never known.
     func findAgain() async {
+        guard let old = soundbar, !isSearching else { return }
         await search()
-        if let serial = soundbar?.serial {
+        // Only if nothing changed meanwhile: another soundbar was chosen, this one was forgotten, or it's back.
+        guard soundbar == old, connection != .connected else { return }
+        if let serial = old.serial {
             if let match = found.first(where: { $0.serial == serial }) { await choose(match); return }
             problem = found.isEmpty ? "Couldn't find your soundbar. Check it's plugged in and on this Wi-Fi."
                 : "Found a different soundbar, not yours. To switch to it, tap \"Use a different soundbar\" in Settings."
@@ -641,6 +651,7 @@ final class SoundbarModel {
 
     func forgetSoundbar() {
         pollTask?.cancel()
+        relocations = 0
         soundbar = nil
         found = []
         searchFinished = false

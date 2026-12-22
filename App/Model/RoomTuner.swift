@@ -24,11 +24,13 @@ enum RoomTuning {
         case tooQuiet
         case noMicrophone
         case speakerChanged
+        case notWireless
 
         var errorDescription: String? {
             switch self {
             case .tooQuiet: "The test sound was too quiet to measure. Turn the volume up a little and try again."
             case .speakerChanged: "The sound stopped going to the soundbar partway through, so nothing was changed. Reconnect it and try again."
+            case .notWireless: "The sound is playing on this phone, not the soundbar. Close this, choose your soundbar as the speaker, and try again."
             case .noMicrophone: "Soundstage needs the microphone to hear the test sound. You can turn it on in Settings › Soundstage."
             }
         }
@@ -262,7 +264,7 @@ final class RoomTuner {
     private(set) var phase: Phase = .ready
     private var before: SoundbarState?
     private var task: Task<Void, Never>?
-    /// Where the sound was going when the test sound started (nil if not to a wireless speaker).
+    /// Where the sound was going when the test sound started (always a wireless one).
     private var speaker: String?
     /// Set once the test has turned the soundbar up, so the volume always goes back.
     private var raisedVolume = false
@@ -304,12 +306,16 @@ final class RoomTuner {
         }
         // Closed or stopped while the microphone question was showing.
         guard !Task.isCancelled else { return }
-        before = model.state
-        raisedVolume = false
-        model.isTuning = true
         let listener = RoomListener()
         do {
             try RoomListener.prepareSession()
+            // Only ever with the sound going to the soundbar, never the phone's own speaker (also on "Try again").
+            // Checked before anything on the soundbar is touched, so there's nothing to put back.
+            guard let output = RoomTuning.outputName else { throw RoomTuning.TuneError.notWireless }
+            speaker = output
+            before = model.state
+            raisedVolume = false
+            model.isTuning = true
             // Measure with nothing coloured: flat equaliser, subwoofer at 0, plain processing.
             model.set(.mode(.direct))
             model.set(.bass(0))
@@ -323,7 +329,7 @@ final class RoomTuner {
             let rate = listener.sampleRate
             let ambient = RoomTuning.bandLevels(listener.take(), sampleRate: rate)
 
-            speaker = RoomTuning.outputName
+            try checkSpeaker()
             listener.playNoise()
             var elapsed = 0.0
             var measured: [[Double]] = []
