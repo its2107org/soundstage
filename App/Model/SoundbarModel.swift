@@ -248,7 +248,7 @@ final class SoundbarModel {
         if let serial = soundbar?.serial {
             if let match = found.first(where: { $0.serial == serial }) { await choose(match); return }
             problem = found.isEmpty ? "Couldn't find your soundbar. Check it's plugged in and on this Wi-Fi."
-                : "Found a different soundbar, not yours. To switch to it, choose it in Settings."
+                : "Found a different soundbar, not yours. To switch to it, tap \"Use a different soundbar\" in Settings."
         } else if let first = found.first {
             await choose(first)
         }
